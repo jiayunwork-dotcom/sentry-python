@@ -3,10 +3,11 @@ import inspect
 import os
 import re
 import sys
+import threading
 from collections.abc import Mapping
 from datetime import timedelta
 from functools import wraps
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 import uuid
 
 import sentry_sdk
@@ -31,7 +32,9 @@ if TYPE_CHECKING:
     from typing import Any
     from typing import Dict
     from typing import Generator
+    from typing import List
     from typing import Optional
+    from typing import Tuple
     from typing import Union
 
     from types import FrameType
@@ -110,7 +113,7 @@ def has_tracing_enabled(options):
 def record_sql_queries(
     cursor,  # type: Any
     query,  # type: Any
-    params_list,  # type:  Any
+    params_list,  # type: Any
     paramstyle,  # type: Optional[str]
     executemany,  # type: bool
     record_cursor_repr=False,  # type: bool
@@ -621,6 +624,190 @@ def should_propagate_trace(client, url):
         return False
 
     return match_regex_list(url, trace_propagation_targets, substring_matching=True)
+
+
+TRACE_ORIGIN_DEFAULT_PORTS = {
+    "http": 80,
+    "https": 443,
+}  # type: Dict[str, int]
+
+TRACE_ORIGIN_ALIAS_TRACE_ID_LENGTH = 32
+TRACE_ORIGIN_ALIAS_SPAN_ID_LENGTH = 16
+
+SENTRY_BAGGAGE_PREFIX = "sentry-"
+SENTRY_BAGGAGE_PREFIX_REGEX = re.compile(r"^sentry-", re.IGNORECASE)
+
+
+def normalize_trace_origin(destination_url):
+    # type: (Any) -> str
+    """
+    Return the canonical origin key for a destination URL.
+
+    The origin is built from the lower-cased scheme, the lower-cased host
+    and the port. The default ports (80 for ``http`` and 443 for
+    ``https``) are filled in, so ``http://example.com`` and
+    ``http://example.com:80`` normalize to the same origin.
+
+    ``destination_url`` must be an absolute ``http``/``https`` URL with a
+    host. Any other value raises :class:`ValueError`.
+    """
+    if not isinstance(destination_url, str):
+        try:
+            destination_url = str(destination_url)
+        except Exception:
+            raise ValueError(
+                "trace_origin_aliases destination_url must be an absolute "
+                "http(s) URL string, got %r" % (destination_url,)
+            )
+
+    try:
+        parsed_url = urlsplit(destination_url)
+        scheme = (parsed_url.scheme or "").lower()
+        host = parsed_url.hostname
+        if host is not None:
+            host = host.lower()
+        port = parsed_url.port
+    except ValueError as exc:
+        raise ValueError(
+            "trace_origin_aliases destination_url is not a valid URL: %r"
+            % (destination_url,)
+        ) from exc
+
+    if scheme not in TRACE_ORIGIN_DEFAULT_PORTS:
+        raise ValueError(
+            "trace_origin_aliases destination_url must be an absolute "
+            "http(s) URL with a host, got %r" % (destination_url,)
+        )
+
+    if not host:
+        raise ValueError(
+            "trace_origin_aliases destination_url must include a host, "
+            "got %r" % (destination_url,)
+        )
+
+    if port is None:
+        port = TRACE_ORIGIN_DEFAULT_PORTS[scheme]
+
+    if ":" in host:
+        # IPv6 literal, keep the brackets.
+        host = "[%s]" % host
+
+    return "%s://%s:%d" % (scheme, host, port)
+
+
+class TraceOriginAliasRegistry:
+    """
+    Assigns stable, per-origin aliases to original trace and span IDs.
+
+    The registry is scoped to a single SDK Client (it is stored on the
+    client) and lives for as long as that client lives. The mappings are
+    synchronized so that concurrent first lookups of the same original
+    ID at the same origin all receive the same alias.
+    """
+
+    def __init__(self):
+        # type: () -> None
+        self._lock = threading.Lock()
+        self._trace_id_aliases = {}  # type: Dict[Tuple[str, str], str]
+        self._span_id_aliases = {}  # type: Dict[Tuple[str, str], str]
+
+    @staticmethod
+    def _generate_alias(length, original_id):
+        # type: (int, str) -> str
+        while True:
+            alias = uuid.uuid4().hex[:length]
+            # Aliases must be nonzero hex ids and differ from the original.
+            if alias != original_id and int(alias, 16) != 0:
+                return alias
+
+    def _get_alias(self, aliases, origin, original_id, length):
+        # type: (Dict[Tuple[str, str], str, str, int]) -> str
+        key = (origin, original_id)
+        with self._lock:
+            alias = aliases.get(key)
+            if alias is None:
+                alias = self._generate_alias(length, original_id)
+                aliases[key] = alias
+            return alias
+
+    def get_trace_id_alias(self, origin, original_trace_id):
+        # type: (str, str) -> str
+        return self._get_alias(
+            self._trace_id_aliases,
+            origin,
+            original_trace_id,
+            TRACE_ORIGIN_ALIAS_TRACE_ID_LENGTH,
+        )
+
+    def get_span_id_alias(self, origin, original_span_id):
+        # type: (str, str) -> str
+        return self._get_alias(
+            self._span_id_aliases,
+            origin,
+            original_span_id,
+            TRACE_ORIGIN_ALIAS_SPAN_ID_LENGTH,
+        )
+
+
+def get_trace_origin_alias_registry(client):
+    # type: (Any) -> TraceOriginAliasRegistry
+    """
+    Return the :class:`TraceOriginAliasRegistry` owned by ``client``,
+    creating and attaching it on first use.
+    """
+    registry = getattr(client, "_trace_origin_alias_registry", None)
+    if registry is None:
+        registry = TraceOriginAliasRegistry()
+        try:
+            client._trace_origin_alias_registry = registry
+        except Exception:
+            # A client that does not allow attribute assignment cannot keep
+            # a stable registry; this only affects exotic internal clients.
+            pass
+    return registry
+
+
+def strip_sentry_baggage_members(baggage_header):
+    # type: (Optional[str]) -> str
+    """
+    Remove all ``sentry-*`` members (case-insensitive key match) from a
+    W3C baggage header. The remaining members keep their original order
+    and are returned as a canonical comma-separated string.
+    """
+    if not baggage_header:
+        return ""
+
+    kept_members = []  # type: List[str]
+    for member in baggage_header.split(","):
+        member = member.strip()
+        if not member:
+            continue
+        key = member.split("=", 1)[0].strip()
+        if SENTRY_BAGGAGE_PREFIX_REGEX.match(key):
+            continue
+        kept_members.append(member)
+
+    return ",".join(kept_members)
+
+
+def build_aliased_baggage(baggage_header, alias_trace_id):
+    # type: (Optional[str], str) -> str
+    """
+    Sanitize a baggage header by dropping every ``sentry-*`` member and
+    append a ``sentry-trace_id`` member carrying the aliased trace id.
+    Other members keep their original order.
+    """
+    cleaned_baggage = strip_sentry_baggage_members(baggage_header)
+    sentry_trace_id_member = "%s%s=%s" % (
+        SENTRY_BAGGAGE_PREFIX,
+        "trace_id",
+        alias_trace_id,
+    )
+
+    if cleaned_baggage:
+        return cleaned_baggage + "," + sentry_trace_id_member
+
+    return sentry_trace_id_member
 
 
 def normalize_incoming_data(incoming_data):

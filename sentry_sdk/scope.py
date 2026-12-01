@@ -17,9 +17,14 @@ from sentry_sdk.session import Session
 from sentry_sdk.telemetry_consent import TelemetryConsent
 from sentry_sdk.tracing_utils import (
     Baggage,
+    build_aliased_baggage,
+    extract_sentrytrace_data,
+    get_trace_origin_alias_registry,
     has_tracing_enabled,
     normalize_incoming_data,
+    normalize_trace_origin,
     PropagationContext,
+    should_propagate_trace,
 )
 from sentry_sdk.tracing import (
     BAGGAGE_HEADER_NAME,
@@ -660,14 +665,92 @@ class Scope:
 
         If a span is given, the trace data will taken from the span.
         If no span is given, the trace data is taken from the scope.
+
+        If ``destination_url`` is provided, the headers are generated for
+        that specific destination. The URL must be an absolute ``http`` or
+        ``https`` URL with a host (otherwise :class:`ValueError` is
+        raised). The usual ``propagate_traces`` and
+        ``trace_propagation_targets`` gates apply. When the client has
+        ``trace_origin_aliases`` enabled, the ``sentry-trace`` header uses
+        stable per-origin aliases of the original trace and span ids and
+        the baggage's ``sentry-trace_id`` is aligned with that alias.
         """
+        destination_url = kwargs.get("destination_url")
+        if destination_url is not None:
+            # Validate eagerly so that an invalid destination raises
+            # ValueError at the call site, not only while iterating.
+            normalize_trace_origin(destination_url)
+
+        return self._iter_trace_propagation_headers(*args, **kwargs)
+
+    def _iter_trace_propagation_headers(self, *args, **kwargs):
+        # type: (Any, Any) -> Generator[Tuple[str, str], None, None]
         client = self.get_client()
         if not client.options.get("propagate_traces"):
             return
 
+        destination_url = kwargs.pop("destination_url", None)
         span = kwargs.pop("span", None)
         span = span or self.span
 
+        if destination_url is None:
+            for header in self._iter_trace_propagation_source_headers(span, client):
+                yield header
+            return
+
+        origin = normalize_trace_origin(destination_url)
+
+        # Apply the same per-destination gates as the HTTP integrations.
+        if not should_propagate_trace(client, destination_url):
+            return
+
+        source_headers = list(self._iter_trace_propagation_source_headers(span, client))
+
+        original_sentry_trace = None
+        source_baggage = None
+        for key, value in source_headers:
+            if key == SENTRY_TRACE_HEADER_NAME:
+                original_sentry_trace = value
+            elif key == BAGGAGE_HEADER_NAME:
+                source_baggage = value
+
+        # A substitute header is only produced when there is an original
+        # sentry-trace header to alias.
+        if original_sentry_trace is None:
+            return
+
+        if not client.options.get("trace_origin_aliases"):
+            for header in source_headers:
+                yield header
+            return
+
+        trace_data = extract_sentrytrace_data(original_sentry_trace)
+        if (
+            trace_data is None
+            or not trace_data.get("trace_id")
+            or not trace_data.get("parent_span_id")
+        ):
+            return
+
+        registry = get_trace_origin_alias_registry(client)
+        alias_trace_id = registry.get_trace_id_alias(origin, trace_data["trace_id"])
+        alias_span_id = registry.get_span_id_alias(origin, trace_data["parent_span_id"])
+
+        # The alias traceparent deliberately omits the sampling bit.
+        yield SENTRY_TRACE_HEADER_NAME, "%s-%s" % (
+            alias_trace_id,
+            alias_span_id,
+        )
+
+        yield BAGGAGE_HEADER_NAME, build_aliased_baggage(source_baggage, alias_trace_id)
+
+    def _iter_trace_propagation_source_headers(self, span, client):
+        # type: (Optional[Span], Any) -> Generator[Tuple[str, str], None, None]
+        """
+        Yield the unmodified propagation headers from the active span or
+        the scope's propagation context, using the original generation
+        rules.
+        """
         if has_tracing_enabled(client.options) and span is not None:
             for header in span.iter_headers():
                 yield header

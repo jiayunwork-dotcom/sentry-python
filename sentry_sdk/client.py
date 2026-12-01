@@ -98,6 +98,12 @@ def _get_options(*args, **kwargs):
 
         rv[key] = value
 
+    if not isinstance(rv["trace_origin_aliases"], bool):
+        raise ValueError(
+            "Invalid value for trace_origin_aliases: expected a boolean, "
+            "got %r" % (rv["trace_origin_aliases"],)
+        )
+
     if rv["dsn"] is None:
         rv["dsn"] = os.environ.get("SENTRY_DSN")
 
@@ -163,6 +169,13 @@ class BaseClient:
         self.transport = None  # type: Optional[Transport]
         self.monitor = None  # type: Optional[Monitor]
         self.metrics_aggregator = None  # type: Optional[MetricsAggregator]
+
+        # Per-Client stable origin aliases for trace propagation
+        # (trace_origin_aliases). Created here so concurrent first uses can
+        # never race on lazy initialization.
+        from sentry_sdk.tracing_utils import TraceOriginAliasRegistry
+
+        self._trace_origin_alias_registry = TraceOriginAliasRegistry()
 
     def __getstate__(self, *args, **kwargs):
         # type: (*Any, **Any) -> Any
