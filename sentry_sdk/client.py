@@ -41,6 +41,7 @@ from sentry_sdk.profiler.transaction_profiler import (
     Profile,
     setup_profiler,
 )
+from sentry_sdk._isolated import isolate_event
 from sentry_sdk.scrubber import EventScrubber
 from sentry_sdk.monitor import Monitor
 from sentry_sdk.spotlight import setup_spotlight
@@ -567,7 +568,7 @@ class _Client(BaseClient):
 
         for key in "release", "environment", "server_name", "dist":
             if event.get(key) is None and self.options[key] is not None:
-                event[key] = str(self.options[key]).strip()  # type: ignore[literal-required]
+                event[key] = str(self.options[key]).strip()
         if event.get("sdk") is None:
             sdk_info = dict(SDK_INFO)
             sdk_info["integrations"] = sorted(self.integrations.keys())
@@ -591,6 +592,12 @@ class _Client(BaseClient):
         # Postprocess the event here so that annotated types do
         # generally not surface in before_send
         if event is not None:
+            # Resolve the per-capture isolation wrappers into plain
+            # dictionaries and lists before handing the payload to code that
+            # expects regular containers.
+            isolation = getattr(event, "_isolation", None)
+            if isolation is not None:
+                event = isolation.flatten(event)
             event = cast(
                 "Event",
                 serialize(
@@ -811,9 +818,21 @@ class _Client(BaseClient):
             # dropped before it reaches the transport.
             return None
 
+        # Work on an isolated, copy-on-write view of the caller's event.
+        # Everything the scope merge, event processors and the event scrubber
+        # do to the payload stays local to this capture: the dictionaries and
+        # lists handed in by the caller (or stored on a scope) are never
+        # modified.  The same event can therefore be captured repeatedly.
+        isolated_event = isolate_event(cast("Dict[str, Any]", event))
+        event = cast("Event", isolated_event)
+
+        # Each successful capture gets a fresh id unless the caller provided
+        # one.  Assign it on the isolated view only so the caller's event is
+        # not touched.
         event_id = event.get("event_id")
         if event_id is None:
-            event["event_id"] = event_id = uuid.uuid4().hex
+            event_id = uuid.uuid4().hex
+            event["event_id"] = event_id
         if not self._should_capture(event, hint, scope):
             return None
 

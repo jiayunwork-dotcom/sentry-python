@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from itertools import chain
 
+from sentry_sdk._isolated import _Isolation
 from sentry_sdk.attachments import Attachment
 from sentry_sdk.consts import DEFAULT_MAX_BREADCRUMBS, FALSE_VALUES, INSTRUMENTER
 from sentry_sdk.profiler.continuous_profiler import try_autostart_continuous_profiler
@@ -1448,6 +1449,40 @@ class Scope:
         logger.info("%s (%s) dropped event", ty, cause)
         return None
 
+    def _re_isolate_event(self, event, previous_event=None):
+        # type: (Optional[Event], Optional[Event]) -> Optional[Event]
+        """
+        Event processors may return a brand new event dict.  Such a dict can
+        still reference containers the caller owns (e.g. by building the new
+        event from parts of the old one).  Re-wrap it with the same isolation
+        so further processing keeps mutating this capture's private view.
+        """
+        if event is None or isinstance(event, dict) is False:
+            return event
+
+        isolation = getattr(event, "_isolation", None)
+        if isinstance(isolation, _Isolation):
+            # Already an isolated view of this capture.
+            return event
+
+        if previous_event is None:
+            # The capture was started outside of Client.capture_event (e.g.
+            # a direct apply_to_event call); keep the historical behavior.
+            return event
+
+        isolation = getattr(previous_event, "_isolation", None)
+        if not isinstance(isolation, _Isolation):
+            return event
+
+        wrapped = isolation.wrap(event)
+
+        # A processor that replaces the whole event would otherwise drop the
+        # event id assigned at the start of this capture.
+        if "event_id" not in wrapped and previous_event.get("event_id") is not None:
+            wrapped["event_id"] = previous_event["event_id"]
+
+        return wrapped
+
     def run_error_processors(self, event, hint):
         # type: (Event, Hint) -> Optional[Event]
         """
@@ -1466,7 +1501,10 @@ class Scope:
                 if new_event is None:
                     return self._drop(error_processor, "error processor")
 
-                event = new_event
+                re_isolated = self._re_isolate_event(new_event, event)
+                if re_isolated is None:
+                    return self._drop(error_processor, "error processor")
+                event = re_isolated
 
         return event
 
@@ -1491,12 +1529,16 @@ class Scope:
             )
 
             for event_processor in event_processors:
+                previous_event = event
                 new_event = event
                 with capture_internal_exceptions():
                     new_event = event_processor(event, hint)
                 if new_event is None:
                     return self._drop(event_processor, "event processor")
-                event = new_event
+                re_isolated = self._re_isolate_event(new_event, previous_event)
+                if re_isolated is None:
+                    return self._drop(event_processor, "event processor")
+                event = re_isolated
 
         return event
 
@@ -1515,8 +1557,9 @@ class Scope:
 
         # put all attachments into the hint. This lets callbacks play around
         # with attachments. We also later pull this out of the hint when we
-        # create the envelope.
-        attachments_to_send = hint.get("attachments") or []
+        # create the envelope.  Copy the caller's list so appending the scope's
+        # attachments does not leak into a hint reused across captures.
+        attachments_to_send = list(hint.get("attachments") or ())
         for attachment in self._attachments:
             if not is_transaction or attachment.add_to_transactions:
                 attachments_to_send.append(attachment)
