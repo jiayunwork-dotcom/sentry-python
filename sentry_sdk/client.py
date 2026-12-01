@@ -22,6 +22,7 @@ from sentry_sdk.utils import (
     logger,
 )
 from sentry_sdk.serializer import serialize
+from sentry_sdk.telemetry_consent import TelemetryConsent
 from sentry_sdk.tracing import trace
 from sentry_sdk.transport import HttpTransport, make_transport
 from sentry_sdk.consts import (
@@ -176,6 +177,13 @@ class BaseClient:
         # type: () -> Optional[str]
         return None
 
+    def new_telemetry_consent(self):
+        # type: () -> TelemetryConsent
+        raise RuntimeError(
+            "Cannot create a telemetry consent without a DSN: the SDK "
+            "cannot guarantee that revoked telemetry is not sent."
+        )
+
     def should_send_default_pii(self):
         # type: () -> bool
         return False
@@ -326,7 +334,7 @@ class _Client(BaseClient):
 
         try:
             _client_init_debug.set(self.options["debug"])
-            self.transport = make_transport(self.options)
+            self.transport = make_transport(self.options, client=self)
 
             self.monitor = None
             if self.transport:
@@ -456,6 +464,43 @@ class _Client(BaseClient):
         # type: () -> Optional[str]
         """Returns the configured DSN as string."""
         return self.options["dsn"]
+
+    def new_telemetry_consent(self):
+        # type: () -> TelemetryConsent
+        """Create a new, independent telemetry consent.
+
+        The returned :py:class:`sentry_sdk.telemetry_consent.TelemetryConsent`
+        can be bound to isolation scopes via
+        :py:meth:`sentry_sdk.Scope.set_telemetry_consent`. Envelopes governed
+        by the consent can only leave the process while the consent is valid
+        (see :py:meth:`TelemetryConsent.revoke`).
+
+        :raises RuntimeError: If the client has no DSN, uses a custom
+            transport or has Spotlight enabled. In these configurations the
+            SDK cannot guarantee that a revocation prevents data from being
+            sent, so creating a consent is not allowed.
+        """
+        if not self.options.get("dsn"):
+            raise RuntimeError(
+                "Cannot create a telemetry consent without a DSN: the SDK "
+                "cannot guarantee that revoked telemetry is not sent."
+            )
+
+        if self.options.get("transport") is not None and not isinstance(
+            self.transport, HttpTransport
+        ):
+            raise RuntimeError(
+                "Cannot create a telemetry consent with a custom transport: "
+                "the SDK cannot guarantee that revoked telemetry is not sent."
+            )
+
+        if self.options.get("spotlight"):
+            raise RuntimeError(
+                "Cannot create a telemetry consent with Spotlight enabled: "
+                "the SDK cannot guarantee that revoked telemetry is not sent."
+            )
+
+        return TelemetryConsent(self)
 
     def _prepare_event(
         self,
@@ -753,9 +798,20 @@ class _Client(BaseClient):
         """
         if hint is None:
             hint = {}
-        event_id = event.get("event_id")
         hint = dict(hint or ())  # type: Hint
 
+        # Telemetry consents governing this capture. These are passed
+        # in-process only (via the hint) and are never serialized.
+        telemetry_consents = hint.pop("_telemetry_consents", None)
+        if telemetry_consents and not all(
+            consent.is_valid_for(self) for consent in telemetry_consents
+        ):
+            # A bound consent was revoked or belongs to a different client.
+            # The whole envelope (including spans and attachments) must be
+            # dropped before it reaches the transport.
+            return None
+
+        event_id = event.get("event_id")
         if event_id is None:
             event["event_id"] = event_id = uuid.uuid4().hex
         if not self._should_capture(event, hint, scope):
@@ -809,6 +865,9 @@ class _Client(BaseClient):
 
         for attachment in attachments or ():
             envelope.add_item(attachment.to_envelope_item())
+
+        if telemetry_consents:
+            envelope.telemetry_consents = tuple(telemetry_consents)
 
         if self.spotlight:
             self.spotlight.capture_envelope(envelope)

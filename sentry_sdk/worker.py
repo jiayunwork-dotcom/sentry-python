@@ -125,6 +125,17 @@ class BackgroundWorker:
         except FullError:
             return False
 
+    def cancel(self, callback):
+        # type: (Callable[[], None]) -> bool
+        """Remove a previously submitted task from the queue before it runs.
+
+        Returns ``True`` if the task was still waiting and has been removed
+        (freeing its queue slot immediately), ``False`` if the task was not
+        found in the queue (e.g. it is already being processed by the worker
+        thread).
+        """
+        return self._queue.remove(callback)
+
     def _target(self):
         # type: () -> None
         while True:

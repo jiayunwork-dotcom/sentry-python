@@ -52,3 +52,6 @@ API Docs
 
 .. autoclass:: sentry_sdk.envelope.Item
    :members:
+
+.. autoclass:: sentry_sdk.telemetry_consent.TelemetryConsent
+   :members:

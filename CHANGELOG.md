@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- Add revocable telemetry consent (`Client.new_telemetry_consent()`, `Scope.set_telemetry_consent()`). A consent can be bound to an isolation scope and revoked at any time; revoking drops every governed envelope (events, spans and attachments) that has not yet obtained its irrevocable send eligibility, including envelopes already waiting in the transport queue. Consent objects and their identity stay in-process and are never serialized.
+
 ## 2.15.0
 
 ### Integrations

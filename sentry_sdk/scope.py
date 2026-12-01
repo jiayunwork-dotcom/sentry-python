@@ -14,6 +14,7 @@ from sentry_sdk.consts import DEFAULT_MAX_BREADCRUMBS, FALSE_VALUES, INSTRUMENTE
 from sentry_sdk.profiler.continuous_profiler import try_autostart_continuous_profiler
 from sentry_sdk.profiler.transaction_profiler import Profile
 from sentry_sdk.session import Session
+from sentry_sdk.telemetry_consent import TelemetryConsent
 from sentry_sdk.tracing_utils import (
     Baggage,
     has_tracing_enabled,
@@ -192,6 +193,7 @@ class Scope:
         "client",
         "_type",
         "_last_event_id",
+        "_telemetry_consent",
     )
 
     def __init__(self, ty=None, client=None):
@@ -248,6 +250,9 @@ class Scope:
         rv._profile = self._profile
 
         rv._last_event_id = self._last_event_id
+
+        # The consent binding is inherited by forks as-is.
+        rv._telemetry_consent = self._telemetry_consent
 
         return rv
 
@@ -418,6 +423,48 @@ class Scope:
 
         """
         self.client = client if client is not None else NonRecordingClient()
+
+    def set_telemetry_consent(self, consent):
+        # type: (Optional[TelemetryConsent]) -> None
+        """Bind a telemetry consent to this (isolation) scope.
+
+        Only consents created by the client that is currently active on this
+        scope can be bound. Passing ``None`` removes the binding.
+
+        Rebinding only affects this scope: previously forked child scopes and
+        consents already obtained by captures keep working with their existing
+        binding.
+
+        :param consent: A consent returned by
+            :py:meth:`sentry_sdk.Client.new_telemetry_consent`, or ``None`` to
+            remove an existing binding.
+
+        :raises ValueError: If ``consent`` was not created by the client
+            currently active on this scope.
+        """
+        if consent is None:
+            self._telemetry_consent = None
+            return
+
+        if not isinstance(consent, TelemetryConsent):
+            raise ValueError(
+                "Expected a TelemetryConsent created by "
+                "Client.new_telemetry_consent()."
+            )
+
+        active_client = self.get_client()
+        if not consent.is_valid_for(active_client):
+            raise ValueError(
+                "The telemetry consent was not created by the client currently "
+                "active on this scope."
+            )
+
+        self._telemetry_consent = consent
+
+    def get_telemetry_consent(self):
+        # type: () -> Optional[TelemetryConsent]
+        """Return the telemetry consent bound to this scope, if any."""
+        return self._telemetry_consent
 
     def fork(self):
         # type: () -> Scope
@@ -685,6 +732,10 @@ class Scope:
 
         # self._last_event_id is only applicable to isolation scopes
         self._last_event_id = None  # type: Optional[str]
+
+        # The telemetry consent bound to this scope (isolation scopes only).
+        # ``None`` means captures from this scope are not consent-gated.
+        self._telemetry_consent = None
 
     @_attr_setter
     def level(self, value):
@@ -1045,6 +1096,10 @@ class Scope:
             max_spans = (client.options["_experiments"].get("max_spans")) or 1000
             transaction.init_span_recorder(maxlen=max_spans)
 
+        # The transaction is constrained by the telemetry consent already
+        # bound to the active isolation scope when it is started.
+        transaction._telemetry_consent = self.get_isolation_scope()._telemetry_consent
+
         return transaction
 
     def start_span(self, instrumenter=INSTRUMENTER.SENTRY, **kwargs):
@@ -1145,6 +1200,22 @@ class Scope:
             return None
 
         scope = self._merge_scopes(scope, scope_kwargs)
+
+        # Captures are gated by the consent bound to the active isolation
+        # scope at the time the capture starts.
+        active_isolation_scope = _isolation_scope.get()
+        telemetry_consent = (
+            active_isolation_scope._telemetry_consent
+            if active_isolation_scope is not None
+            else None
+        )
+        # Transactions may already carry the combination of the consents bound
+        # at their start and at finish(); do not clobber that.
+        if telemetry_consent is not None and not (
+            hint and "_telemetry_consents" in hint
+        ):
+            hint = dict(hint or ())
+            hint["_telemetry_consents"] = (telemetry_consent,)
 
         event_id = self.get_client().capture_event(event=event, hint=hint, scope=scope)
 

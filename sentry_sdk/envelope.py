@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any
     from typing import Optional
+    from typing import Tuple
     from typing import Union
     from typing import Dict
     from typing import List
@@ -47,6 +48,11 @@ class Envelope:
         else:
             items = list(items)
         self.items = items
+
+        # Telemetry consents governing this envelope. This is intentionally
+        # NOT part of the serialized envelope: consent objects and their
+        # identity never leave the process.
+        self.telemetry_consents = None  # type: Optional[Tuple[Any, ...]]
 
     @property
     def description(self):

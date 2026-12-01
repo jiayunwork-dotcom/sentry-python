@@ -1,6 +1,7 @@
 from sentry_sdk.scope import Scope
 from sentry_sdk.transport import Transport, HttpTransport
 from sentry_sdk.client import Client
+from sentry_sdk.telemetry_consent import TelemetryConsent
 
 from sentry_sdk.api import *  # noqa
 
@@ -12,6 +13,7 @@ __all__ = [  # noqa
     "Client",
     "Transport",
     "HttpTransport",
+    "TelemetryConsent",
     "integrations",
     # From sentry_sdk.api
     "init",

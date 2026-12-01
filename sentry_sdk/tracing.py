@@ -761,6 +761,9 @@ class Transaction(Span):
         "_contexts",
         "_profile",
         "_baggage",
+        # Consent that was bound to the active isolation scope when the
+        # transaction was started. In-process only, never serialized.
+        "_telemetry_consent",
     )
 
     def __init__(  # type: ignore[misc]
@@ -785,6 +788,9 @@ class Transaction(Span):
             None
         )  # type: Optional[sentry_sdk.profiler.transaction_profiler.Profile]
         self._baggage = baggage
+        self._telemetry_consent = (
+            None
+        )  # type: Optional["sentry_sdk.telemetry_consent.TelemetryConsent"]
 
     def __repr__(self):
         # type: () -> str
@@ -1004,6 +1010,22 @@ class Transaction(Span):
             metrics_summary = self._local_aggregator.to_json()
             if metrics_summary:
                 event["_metrics_summary"] = metrics_summary
+
+        # The transaction is also constrained by the consent bound to the
+        # active isolation scope when finish() is called. Both constraints
+        # apply: if either consent was revoked or does not belong to the
+        # sending client, the whole envelope (spans included) is dropped.
+        finish_consent = sentry_sdk.get_isolation_scope().get_telemetry_consent()
+        consents = []
+        if self._telemetry_consent is not None:
+            consents.append(self._telemetry_consent)
+        if finish_consent is not None and finish_consent not in consents:
+            consents.append(finish_consent)
+
+        if consents:
+            return scope.capture_event(
+                event, hint={"_telemetry_consents": tuple(consents)}
+            )
 
         return scope.capture_event(event)
 

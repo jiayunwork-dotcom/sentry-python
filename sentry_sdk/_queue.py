@@ -267,6 +267,24 @@ class Queue:
         """
         return self.get(block=False)
 
+    def remove(self, item):
+        """Remove an item that is still waiting in the queue.
+
+        Returns ``True`` when the item was found and removed (immediately
+        freeing a queue slot) and ``False`` when the item was not present
+        (for example because it is already being processed by the consumer).
+        """
+        with self.mutex:
+            try:
+                self.queue.remove(item)
+            except ValueError:
+                return False
+
+            self.unfinished_tasks -= 1
+            self.not_full.notify()
+            self.all_tasks_done.notify_all()
+            return True
+
     # Override these methods to implement other queue organizations
     # (e.g. stack or priority queue).
     # These will only be called with appropriate locks held

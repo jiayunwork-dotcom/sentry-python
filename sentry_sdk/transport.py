@@ -14,6 +14,7 @@ import certifi
 
 import sentry_sdk
 from sentry_sdk.consts import EndpointType
+from sentry_sdk.telemetry_consent import consent_allows_send
 from sentry_sdk.utils import Dsn, logger, capture_internal_exceptions
 from sentry_sdk.worker import BackgroundWorker
 from sentry_sdk.envelope import Envelope, Item, PayloadRef
@@ -197,7 +198,9 @@ class HttpTransport(Transport):
     """The default HTTP transport."""
 
     def __init__(
-        self, options  # type: Dict[str, Any]
+        self,
+        options,  # type: Dict[str, Any]
+        client=None,  # type: Optional[Any]
     ):
         # type: (...) -> None
         from sentry_sdk.consts import VERSION
@@ -205,6 +208,9 @@ class HttpTransport(Transport):
         Transport.__init__(self, options)
         assert self.parsed_dsn is not None
         self.options = options  # type: Dict[str, Any]
+        # The client that owns this transport. Used to verify that a
+        # telemetry consent still belongs to the sending client.
+        self._client = client
         self._worker = BackgroundWorker(queue_size=options["transport_queue_size"])
         self._auth = self.parsed_dsn.to_auth("sentry.python/%s" % VERSION)
         self._disabled_until = {}  # type: Dict[Optional[EventDataCategory], datetime]
@@ -419,6 +425,7 @@ class HttpTransport(Transport):
         self, envelope  # type: Envelope
     ):
         # type: (...) -> None
+        telemetry_consents = envelope.telemetry_consents
 
         # remove all items from the envelope which are over quota
         new_items = []
@@ -433,6 +440,8 @@ class HttpTransport(Transport):
         # Since we're modifying the envelope here make a copy so that others
         # that hold references do not see their envelope modified.
         envelope = Envelope(headers=envelope.headers, items=new_items)
+        # Consent objects are in-process only and must follow the copy.
+        envelope.telemetry_consents = telemetry_consents
 
         if not envelope.items:
             return None
@@ -442,9 +451,12 @@ class HttpTransport(Transport):
         # can attach it to this enveloped scheduled for sending.  This will
         # currently typically attach the client report to the most recent
         # session update.
-        client_report_item = self._fetch_pending_client_report(interval=30)
-        if client_report_item is not None:
-            envelope.items.append(client_report_item)
+        # Consent-gated envelopes never carry client reports: a report would
+        # leak that telemetry was collected under a (possibly revoked) consent.
+        if not telemetry_consents:
+            client_report_item = self._fetch_pending_client_report(interval=30)
+            if client_report_item is not None:
+                envelope.items.append(client_report_item)
 
         body = io.BytesIO()
         if self._compresslevel == 0:
@@ -454,6 +466,19 @@ class HttpTransport(Transport):
                 fileobj=body, mode="w", compresslevel=self._compresslevel
             ) as f:
                 envelope.serialize_into(f)
+
+        # The final HTTP request body is now ready: this is the point where a
+        # send can obtain its irrevocable eligibility. The ordering between
+        # this check and TelemetryConsent.revoke() is fully defined.
+        if not consent_allows_send(telemetry_consents, self._client):
+            # The whole envelope (events, spans, attachments) is dropped. We do
+            # not record client reports for this: the fact that telemetry was
+            # collected must not leave the process.
+            logger.info(
+                "Dropping envelope because a governing telemetry consent "
+                "was revoked or does not belong to the sending client."
+            )
+            return None
 
         assert self.parsed_dsn is not None
         logger.debug(
@@ -577,13 +602,34 @@ class HttpTransport(Transport):
         self, envelope  # type: Envelope
     ):
         # type: (...) -> None
+        consents = envelope.telemetry_consents
+
         def send_envelope_wrapper():
             # type: () -> None
+            if consents:
+                # The task has just been dequeued by the worker and is no
+                # longer a cancellable wait item: stop tracking it. The final
+                # eligibility decision is still made in `_send_envelope` once
+                # the request body is ready, so a revocation still drops the
+                # envelope unless its send has become eligible.
+                for consent in consents:
+                    consent.unregister_pending(self._worker, send_envelope_wrapper)
+
             with capture_internal_exceptions():
                 self._send_envelope(envelope)
                 self._flush_client_reports()
 
+        if consents:
+            # Track the task on every governing consent before it is queued so
+            # that a revocation can cancel it immediately, freeing the queue
+            # slot.
+            for consent in consents:
+                consent.register_pending(self._worker, send_envelope_wrapper)
+
         if not self._worker.submit(send_envelope_wrapper):
+            if consents:
+                for consent in consents:
+                    consent.unregister_pending(self._worker, send_envelope_wrapper)
             self.on_dropped_event("full_queue")
             for item in envelope.items:
                 self.record_lost_event("queue_overflow", item=item)
@@ -659,8 +705,8 @@ class _FunctionTransport(Transport):
             self.capture_event(event)
 
 
-def make_transport(options):
-    # type: (Dict[str, Any]) -> Optional[Transport]
+def make_transport(options, client=None):
+    # type: (Dict[str, Any], Optional[Any]) -> Optional[Transport]
     ref_transport = options["transport"]
 
     # By default, we use the http transport class
@@ -682,6 +728,10 @@ def make_transport(options):
     # if a transport class is given only instantiate it if the dsn is not
     # empty or None
     if options["dsn"]:
+        if transport_cls is HttpTransport:
+            # The built-in transport needs the owning client to verify that
+            # telemetry consents still belong to the sending client.
+            return transport_cls(options, client=client)
         return transport_cls(options)
 
     return None
